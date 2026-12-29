@@ -18,7 +18,7 @@ from dataclasses import dataclass, fields
 from types import SimpleNamespace
 from typing import Any, Iterable
 
-from dnp3.core.enums import ControlCode
+from dnp3.core.enums import CommandStatus, ControlCode
 from dnp3.core.flags import AnalogQuality, BinaryQuality, CounterQuality
 from dnp3.database import (AnalogInputConfig, AnalogOutputConfig, BinaryInputConfig, BinaryOutputConfig, CounterConfig,
                            Database, DatabaseConfig, EventClass)
@@ -65,6 +65,8 @@ class ServedPoint(PointSpec):
     remote_writable: bool = False
     initial_value: Any = None
     readback: Address | None = None      # the input that shows this output's value back; copied on every write
+    minimum: float | None = None         # the range a master may write to an analog output, in engineering units
+    maximum: float | None = None
 
     @classmethod
     def from_dict(cls, spec: dict) -> 'ServedPoint':
@@ -80,8 +82,33 @@ class ServedPoint(PointSpec):
         readback = address_of(spec.get('readback'))
         if readback is not None and base.kind not in OUTPUT_KINDS:
             raise ValueError(f'{base.topic}: only an output names a read-back input')
+        low, high = (None if spec.get(k) in (None, '') else float(spec[k]) for k in ('minimum', 'maximum'))
+        if (low is not None or high is not None) and base.kind is not PointKind.ANALOG_OUTPUT:
+            raise ValueError(f'{base.topic}: only an analog output has a range')
+        if low is not None and high is not None and low > high:
+            raise ValueError(f'{base.topic}: minimum {low} is above maximum {high}')
         return cls(**{f.name: getattr(base, f.name) for f in fields(base)}, event_class=event_class,
-                   remote_writable=remote_writable, initial_value=spec.get('initial_value'), readback=readback)
+                   remote_writable=remote_writable, initial_value=spec.get('initial_value'), readback=readback,
+                   minimum=low, maximum=high)
+
+    def range_refusal(self, wire_value: float) -> str | None:
+        """Why a master may not write ``wire_value`` (as it arrives, before scaling) to this output, or None.
+
+        The range is stated in engineering units; it is compared on the wire, where the values are whole numbers for the
+        integer variations, so the bounds are divided by the scaling once and a rounding error of the division cannot
+        let a value one step past a limit through."""
+        if self.minimum is None and self.maximum is None:
+            return None
+        divisor = self.scaling if self.scaling not in (0, 1.0) else 1.0
+        for bound, below in ((self.minimum, True), (self.maximum, False)):
+            if bound is None:
+                continue
+            limit = bound / divisor
+            slack = 1e-12 * max(abs(limit), 1.0) + 1e-9
+            if (wire_value < limit - slack) if below else (wire_value > limit + slack):
+                return (f'{self.topic}: {wire_value * divisor:g} is {"below the minimum" if below else "above the maximum"}'
+                        f' {bound:g}')
+        return None
 
     @property
     def held(self) -> _Kind:
@@ -142,6 +169,10 @@ class ServedCommandHandler(DefaultCommandHandler):
         spec, refusal = self._check(PointKind.ANALOG_OUTPUT, index)
         if refusal is not None:
             return refusal
+        reason = spec.range_refusal(float(value))
+        if reason is not None:
+            _log.info(f'{self.served.host}:{self.served.port}: refused a write to AO{index}: {reason}')
+            return CommandResult(status=CommandStatus.OUT_OF_RANGE, message=reason)
         if operate:
             self.served.store(spec, float(value), from_master=True)
         return CommandResult.success()
@@ -161,10 +192,14 @@ class ServedOutstation:
 
     def __init__(self, host: str, port: int, *, outstation_address: int = 1, master_address: int = 2,
                  unsolicited: bool = False, unsolicited_classes: Iterable[int] = (1, 2, 3),
+                 analog_output_variation: int = 1, analog_output_in_class_0: bool = True,
                  push: PushCallback | None = None, remote_id=None):
         self.host, self.port = host, port
         self.outstation_address, self.master_address = outstation_address, master_address
         self.unsolicited, self.unsolicited_classes = bool(unsolicited), {int(c) for c in unsolicited_classes}
+        self.analog_output_variation = int(analog_output_variation)   # g40 variation for a variation-0 read and for Class 0
+        # IEEE 1815.2 Table 18 item 3.6.2 says False. Only a False is passed on: the option needs a dnp3py that has it.
+        self.analog_output_in_class_0 = bool(analog_output_in_class_0)
         self.push = push
         self.remote_id = remote_id
         self.points: dict[str, ServedPoint] = {}
@@ -179,6 +214,8 @@ class ServedOutstation:
         classes = self.unsolicited_classes
         self.outstation = Outstation(
             config=OutstationConfig(address=outstation_address, master_address=master_address,
+                                    analog_output_static_variation=self.analog_output_variation,
+                                    **({} if self.analog_output_in_class_0 else {'analog_output_in_class_0': False}),
                                     unsolicited=UnsolicitedConfig(enabled=self.unsolicited, class_1_enabled=1 in classes,
                                                                   class_2_enabled=2 in classes, class_3_enabled=3 in classes)),
             database=self.database, handler=ServedCommandHandler(self))
