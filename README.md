@@ -8,11 +8,13 @@ outstations over TCP.
 
 ## Automatically installed dependencies
 - python = ">=3.11,<4.0"
-- protocol-proxy = ">=2.0.0rc3"
+- protocol-proxy = ">=2.0.0rc4"
 - dnp3py (pure Python, no C dependencies), 0.7.0 or later. Until a release carries the analog output command variations,
   command status delivery, the runner's operate helpers and the two-octet count fix (craigpnnl/dnp3py PRs #231-#233 and
   #235), install the `volttron-dnp3` branch of `davidraker/dnp3py`, tagged v0.7.0:
-  `pip install git+https://github.com/davidraker/dnp3py.git@volttron-dnp3`.
+  `pip install git+https://github.com/davidraker/dnp3py.git@volttron-dnp3`. The version comes from the tag, so the
+  install needs the repository's tags: a shallow clone without them (some uv setups) builds `0.1.devN`, which does not
+  satisfy `>=0.7.0`.
 
 # Installation
 
@@ -51,12 +53,12 @@ writes, `result` maps topic to `{status: "SUCCESS", value}` and `error` carries 
 ## Outstation role
 
 A registration whose `role` is `outstation` (or `server`) makes the proxy *serve* an outstation instead of reaching one:
-a dnp3py `Outstation` on `host:port` (the listener, `0.0.0.0` by default) with the given `outstation_address`, answering
-the master at `master_address`. Its point table holds the served values, which the master reads with class, integrity
-or range polls. Each point row takes, besides the usual columns, `event_class` (1 to 3, or 0; changes of the point are
-buffered in that class and collected by the master's event polls; analog outputs raise no events in dnp3py),
-`remote_writable` (whether the master may operate the point; outputs by default) and `initial_value` (the value to hold
-until something writes it; a point without one reports quality RESTART until then).
+a dnp3py `Outstation` on `host:port` (the listener; `host` is required, `0.0.0.0` for every interface) with the given
+`outstation_address`, answering the master at `master_address`. Its point table holds the served values, which the
+master reads with class, integrity or range polls. Each point row takes, besides the usual columns, `event_class` (1 to
+3, or 0; changes of the point are buffered in that class and collected by the master's event polls; analog outputs raise
+no events in dnp3py), `remote_writable` (whether the master may operate the point; outputs by default) and
+`initial_value` (the value to hold until something writes it; a point without one reports quality RESTART until then).
 
 In this role the same messages mean: `WRITE_POINTS` stores served values (`control_mode` is ignored; every registered
 point may be written), `READ_POINTS` reports the held values, and `RECEIVE_UNSOLICITED` carries the master's accepted

@@ -43,7 +43,7 @@ class Dnp3Proxy(AsyncioProtocolProxy):
         self.clients: dict[str, OutstationClient] = {}       # masters, by outstation address
         self.servers: dict[str, ServedOutstation] = {}       # served outstations, by listener and address
         self.remotes: dict[UUID, Remote] = {}                # either, by the caller's remote id (header version 2)
-        self.loop = asyncio.get_event_loop()
+        self._background: set[asyncio.Task] = set()        # tasks in flight, held so none is collected early
         for name in ('REGISTER_REMOTE', 'REGISTER_OUTSTATION'):
             self.register_callback(self.register_outstation_endpoint, name, provides_response=True, timeout=callback_timeout)
         self.register_callback(self.read_points_endpoint, 'READ_POINTS', provides_response=True, timeout=callback_timeout)
@@ -59,7 +59,7 @@ class Dnp3Proxy(AsyncioProtocolProxy):
 
     @staticmethod
     def server_key(message: dict) -> str:
-        return (f"outstation:{message.get('host', '0.0.0.0')}:{message.get('port', 20000)}"
+        return (f"outstation:{message.get('host')}:{message.get('port', 20000)}"
                 f":{message.get('outstation_address', 1)}")
 
     def _get_client(self, headers, message: dict, action: str) -> Remote | None:
@@ -145,11 +145,14 @@ class Dnp3Proxy(AsyncioProtocolProxy):
             return serialize({}, {'outstation': str(e)})
 
     async def _register_served(self, remote_id: UUID, message: dict):
+        # No default bind address: serving master-writable outputs on every interface has to be asked for.
+        if not message.get('host'):
+            return serialize({}, {'outstation': 'Serving an outstation needs the host (interface) to listen on.'})
         key = self.server_key(message)
         served = self.servers.get(key)
         try:
             if served is None:
-                served = ServedOutstation(message.get('host', '0.0.0.0'), int(message.get('port', 20000)),
+                served = ServedOutstation(message['host'], int(message.get('port', 20000)),
                                           outstation_address=int(message.get('outstation_address', 1)),
                                           master_address=int(message.get('master_address', 2)),
                                           unsolicited=bool(message.get('unsolicited', False)),
@@ -165,7 +168,9 @@ class Dnp3Proxy(AsyncioProtocolProxy):
             return serialize({}, {'outstation': str(e)})
         self.servers[key] = served
         self.remotes[remote_id] = served
-        self.loop.create_task(served.push_all())        # the platform gets the whole served table
+        task = self.loop.create_task(served.push_all())    # the platform gets the whole served table
+        self._background.add(task)
+        task.add_done_callback(self._background.discard)
         return serialize({'server': key, 'points': count, 'role': 'outstation', 'seeded': served.seeded})
 
     @callback

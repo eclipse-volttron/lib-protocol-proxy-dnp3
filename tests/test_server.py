@@ -172,9 +172,12 @@ async def test_proxy_registers_serves_and_closes_an_outstation():
 
     reply = await call(proxy, proxy.register_outstation_endpoint, {'role': 'sideways', 'points': []}, remote=remote)
     assert 'Unknown role' in reply['error']['outstation']
-    reply = await call(proxy, proxy.register_outstation_endpoint, {'role': 'outstation', 'port': 0, 'points': [
+    reply = await call(proxy, proxy.register_outstation_endpoint, {'role': 'outstation', 'host': '127.0.0.1', 'port': 0, 'points': [
         {'topic': 'x', 'group': 3, 'index': 0}]}, remote=uuid4())
     assert 'cannot be served' in reply['error']['outstation'] and len(proxy.servers) == 1
+    reply = await call(proxy, proxy.register_outstation_endpoint, {'role': 'outstation', 'port': 0, 'points': []},
+                       remote=uuid4())
+    assert 'needs the host' in reply['error']['outstation'] and len(proxy.servers) == 1, 'no default bind address'
 
     reply = await call(proxy, proxy.close_outstation_endpoint, {}, remote=remote)
     assert reply['result'] == {'closed': True} and proxy.servers == {} and proxy.remotes == {}
@@ -195,3 +198,21 @@ async def test_registering_a_second_outstation_on_a_busy_port_is_an_error():
     finally:
         for served in list(proxy.servers.values()):
             await served.close()
+
+
+async def test_a_push_in_flight_is_held_until_it_finishes():
+    """The event loop keeps only weak references to tasks; the served outstation holds its pushes until they are sent."""
+    release = asyncio.Event()
+    sent = []
+
+    async def slow_push(values):
+        await release.wait()
+        sent.append(values)
+
+    s = ServedOutstation('127.0.0.1', 0, push=slow_push)
+    s._send_push({'d/ao0': 1.0})
+    assert len(s._pushes) == 1
+    release.set()
+    await asyncio.gather(*s._pushes)
+    await asyncio.sleep(0)
+    assert sent == [{'d/ao0': 1.0}] and s._pushes == set()

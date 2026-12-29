@@ -166,12 +166,14 @@ class ServedOutstation:
         self.outstation_address, self.master_address = outstation_address, master_address
         self.unsolicited, self.unsolicited_classes = bool(unsolicited), {int(c) for c in unsolicited_classes}
         self.push = push
+        self._pushes: set[asyncio.Task] = set()      # pushes in flight, held so none is collected mid-send
         self.remote_id = remote_id
         self.points: dict[str, ServedPoint] = {}
         self._by_key: dict[tuple[PointKind, int], ServedPoint] = {}
         self.seeded = 0
         self._synthetic: dict[Address, PointSpec] = {}     # wire points no row declares: buffers, read-backs, flags
-        self.mux = Multiplexer(write_wire=self._write_wire, read_wire=self._read_wire, push=self._push_sync, engineering=self._engineering_at)
+        self.mux = Multiplexer(write_wire=self._write_wire, read_wire=self._read_wire, push=self._push_sync, engineering=self._engineering_at,
+                               point_spec=ServedPoint.from_dict)
         self.database = Database(config=DatabaseConfig(
             max_binary_inputs=MAX_POINTS_PER_KIND, max_binary_outputs=MAX_POINTS_PER_KIND,
             max_analog_inputs=MAX_POINTS_PER_KIND, max_analog_outputs=MAX_POINTS_PER_KIND,
@@ -308,7 +310,7 @@ class ServedOutstation:
 
     def _push_sync(self, values: dict[str, Any]) -> None:
         if self.push is not None and values:
-            asyncio.get_running_loop().create_task(self._push_safely(values))
+            self._send_push(values)
 
     # ---- lifecycle ----------------------------------------------------------------------------------------------
     async def start(self, timeout: float = BIND_TIMEOUT):
@@ -361,7 +363,12 @@ class ServedOutstation:
         if spec.key in self.mux.reference_points():
             self.mux.refresh_flag()
         if from_master and self.push is not None:
-            asyncio.get_running_loop().create_task(self._push_safely({spec.topic: spec.engineering(self._point(spec))}))
+            self._send_push({spec.topic: spec.engineering(self._point(spec))})
+
+    def _send_push(self, values: dict[str, Any]) -> None:
+        task = asyncio.get_running_loop().create_task(self._push_safely(values))
+        self._pushes.add(task)
+        task.add_done_callback(self._pushes.discard)
 
     async def _push_safely(self, values: dict[str, Any]):
         try:
